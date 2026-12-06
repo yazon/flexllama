@@ -98,6 +98,8 @@
         port: info.port || "unknown",
         autoUnloadTimeout: info.auto_unload_timeout_seconds || 0,
         autoUnloadCountdown: info.auto_unload_countdown_seconds,
+        nCtx: info.n_ctx,
+        nSlots: info.n_slots,
         models: [],
       };
     });
@@ -167,6 +169,7 @@
         <div><strong>Host:</strong> ${safeHost}</div>
         <div><strong>Port:</strong> ${safePort}</div>
         <div><strong>Auto-unload:</strong> ${utils.formatAutoUnloadStatus(data.autoUnloadTimeout, data.autoUnloadCountdown)}</div>
+        ${formatContextRow(data)}
         ${
           data.isActive
             ? `<div><strong>URL:</strong> http://${safeHost}:${safePort}</div>`
@@ -190,6 +193,15 @@
     `;
 
     return card;
+  }
+
+  // Context size llama-server reports for the loaded model (per slot); with
+  // n_ctx "auto" this is what --fit picked from the free VRAM.
+  function formatContextRow(data) {
+    if (!data.isActive || !data.nCtx) return "";
+    const tokens = Number(data.nCtx).toLocaleString("en-US");
+    const slots = data.nSlots > 1 ? ` × ${Number(data.nSlots)} slots` : "";
+    return `<div><strong>Context:</strong> ${tokens} tokens${slots}</div>`;
   }
 
   function createModelItem(model) {

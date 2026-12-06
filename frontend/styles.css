@@ -996,6 +996,15 @@ h2 {
   color: #4dd0e1;
 }
 
+/* display: inline-flex above would otherwise override the hidden attribute */
+.throughput-chip[hidden] {
+  display: none;
+}
+
+.throughput-chip-warning strong {
+  color: #ffb74d;
+}
+
 .throughput-chart-wrapper {
   position: relative;
   height: 200px;

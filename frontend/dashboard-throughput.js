@@ -13,6 +13,8 @@
 
   const GEN_COLOR = "#64ffda";
   const PROMPT_COLOR = "#ffb74d";
+  // Below this draft acceptance rate the draft chip is highlighted.
+  const DRAFT_LOW_ACCEPTANCE = 0.3;
 
   function startThroughputMetricsRefresh() {
     if (state.throughputMetricsInterval) {
@@ -147,6 +149,7 @@
         '<div class="throughput-stats">' +
         '<span class="throughput-chip throughput-avg">Avg/1m <strong>--</strong></span>' +
         '<span class="throughput-chip throughput-peak">Peak <strong>--</strong></span>' +
+        '<span class="throughput-chip throughput-draft" hidden>Draft <strong>--</strong></span>' +
         "</div>" +
         "</div>" +
         '<div class="throughput-chart-wrapper"><canvas></canvas></div>';
@@ -155,6 +158,7 @@
 
     updateStatChip(card, ".throughput-avg strong", model.avg_gen_tps_1m);
     updateStatChip(card, ".throughput-peak strong", model.peak_gen_tps);
+    updateDraftChip(card, model);
 
     const genHistory = historySet.generation_tokens_per_second || [];
     const promptHistory = historySet.prompt_tokens_per_second || [];
@@ -234,6 +238,33 @@
     } else {
       node.textContent = `${Number(value).toFixed(1)} t/s`;
     }
+  }
+
+  // Share of drafted tokens accepted by speculative decoding (MTP, draft
+  // model). Shown only for models that draft; a low value means the draft
+  // length (--spec-draft-n-max) is too high to pay off.
+  function updateDraftChip(card, model) {
+    const chip = card.querySelector(".throughput-draft");
+    if (!chip) return;
+    const total = model.draft_acceptance_total;
+    if (total === null || total === undefined) {
+      chip.hidden = true;
+      return;
+    }
+    chip.hidden = false;
+    chip.querySelector("strong").textContent = `${Math.round(total * 100)}%`;
+    chip.classList.toggle("throughput-chip-warning", total < DRAFT_LOW_ACCEPTANCE);
+    const last = model.last_draft_acceptance;
+    const lastText =
+      last === null || last === undefined
+        ? ""
+        : `, last request ${Math.round(last * 100)}%`;
+    chip.title =
+      `Accepted ${Math.round(total * 100)}% of ${model.draft_tokens_total} drafted tokens` +
+      `${lastText}.` +
+      (total < DRAFT_LOW_ACCEPTANCE
+        ? " Most drafts are rejected: try a lower --spec-draft-n-max."
+        : "");
   }
 
   function destroyChart(alias) {

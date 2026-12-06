@@ -8,6 +8,7 @@ It ensures that all required fields are present and that values are of the corre
 import json
 import os
 import re
+import shlex
 import logging
 
 # Get logger for this module
@@ -20,6 +21,53 @@ LOAD_MODES = ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio")
 # Built-in template names are short identifiers ("gemma", "mistral-v7", "chatml");
 # anything else is treated as inline Jinja source.
 _BUILTIN_TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Values llama-server's --fit treats as "off" (common_arg_utils::is_falsey).
+_FIT_OFF_VALUES = frozenset({"off", "disabled", "false", "0"})
+_FIT_FLAGS = ("--fit", "-fit")
+
+# Split GGUF part names: "<prefix>-00001-of-00003.gguf" (llama_split_path).
+_SPLIT_GGUF_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<count>\d{5})\.gguf$"
+)
+
+
+def split_args(args: str) -> list[str]:
+    """Split a model "args" string like a shell would, falling back to whitespace."""
+    try:
+        return shlex.split(args)
+    except ValueError:
+        return args.split()
+
+
+def strip_fit_off(args: list[str]) -> tuple[list[str], bool]:
+    """Remove "--fit off" (in any spelling llama-server accepts) from args.
+
+    Returns:
+        The remaining args, and whether anything was removed.
+    """
+    kept: list[str] = []
+    removed = False
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token in _FIT_FLAGS and i + 1 < len(args) and args[i + 1] in _FIT_OFF_VALUES:
+            removed = True
+            i += 2
+            continue
+        name, sep, value = token.partition("=")
+        if sep and name in _FIT_FLAGS and value in _FIT_OFF_VALUES:
+            removed = True
+            i += 1
+            continue
+        kept.append(token)
+        i += 1
+    return kept, removed
+
+
+def has_extra_shard_args(args: list[str]) -> bool:
+    """Whether args pass extra GGUF files with --shard / --ple."""
+    return any(token.partition("=")[0] in ("--shard", "--ple") for token in args)
 
 
 def is_builtin_chat_template_name(value) -> bool:
@@ -44,6 +92,9 @@ KNOWN_MODEL_KEYS = {
     "code2wav_model",
     "model_vocoder",
     "n_ctx",
+    "fit_target_mib",
+    "fit_min_ctx",
+    "shards",
     "n_batch",
     "u_batch",
     "n_threads",
@@ -504,6 +555,111 @@ class ConfigManager:
                 "mcp.rate_limit_requests_per_minute must be a positive integer"
             )
 
+    def _validate_fit_options(
+        self, model: dict, index: int, model_args: list[str]
+    ) -> None:
+        """Validate fit_target_mib / fit_min_ctx and their interplay with n_ctx.
+
+        Args:
+            model: The model configuration.
+            index: The index of the model in the configuration.
+            model_args: The model's "args" split into tokens.
+
+        Raises:
+            ValueError: If an option has the wrong type or contradicts n_ctx "auto".
+        """
+        if "fit_target_mib" in model:
+            target = model["fit_target_mib"]
+            values = target if isinstance(target, list) else [target]
+            if not values or any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values
+            ):
+                raise ValueError(
+                    f"Model {index}: fit_target_mib must be a non-negative integer "
+                    "(MiB to leave free on each GPU) or a list with one value per GPU"
+                )
+
+        if "fit_min_ctx" in model:
+            min_ctx = model["fit_min_ctx"]
+            if isinstance(min_ctx, bool) or not isinstance(min_ctx, int) or min_ctx < 1:
+                raise ValueError(
+                    f"Model {index}: fit_min_ctx must be a positive integer"
+                )
+            if isinstance(model.get("n_ctx"), int):
+                logger.warning(
+                    f"Model {index}: fit_min_ctx only applies when n_ctx is 'auto' "
+                    f"(or unset); it has no effect with n_ctx {model['n_ctx']}"
+                )
+
+        if model.get("n_ctx") == "auto" and strip_fit_off(model_args)[1]:
+            raise ValueError(
+                f"Model {index}: n_ctx 'auto' relies on llama-server's --fit, "
+                "but 'args' turns it off with --fit off"
+            )
+
+    def _validate_shards(self, model: dict, index: int, model_args: list[str]) -> None:
+        """Validate the shards option and point out broken split GGUF setups.
+
+        A split model must be loaded from its first part, and llama-server
+        looks for the other parts next to it unless they are given with
+        --shard. Missing parts only fail when the model is first requested, so
+        they are reported here as warnings.
+
+        Args:
+            model: The model configuration.
+            index: The index of the model in the configuration.
+            model_args: The model's "args" split into tokens.
+
+        Raises:
+            ValueError: If shards is not a path or a list of paths.
+        """
+        if "shards" in model:
+            shards = model["shards"]
+            paths = [shards] if isinstance(shards, str) else shards
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or not all(isinstance(p, str) and p for p in paths)
+            ):
+                raise ValueError(
+                    f"Model {index}: shards must be a file path or a list of file paths"
+                )
+            for path in paths:
+                if not os.path.exists(path):
+                    logger.warning(f"Model {index}: shards file not found: {path}")
+
+        match = _SPLIT_GGUF_RE.match(model["model"])
+        if not match:
+            return
+        part, count = int(match["idx"]), match["count"]
+        if part != 1:
+            first = f"{match['prefix']}-00001-of-{count}.gguf"
+            logger.warning(
+                f"Model {index}: 'model' points at part {part} of a split GGUF; "
+                f"llama-server must be given the first part: {first}"
+            )
+            return
+        if (
+            not os.path.exists(model["model"])
+            or "shards" in model
+            or has_extra_shard_args(model_args)
+        ):
+            return
+        missing = [
+            path
+            for path in (
+                f"{match['prefix']}-{i:05d}-of-{count}.gguf"
+                for i in range(2, int(count) + 1)
+            )
+            if not os.path.exists(path)
+        ]
+        if missing:
+            logger.warning(
+                f"Model {index}: split GGUF part(s) not found: {', '.join(missing)}. "
+                "llama-server loads the other parts from the first part's folder; "
+                "finish the download, or list the parts in 'shards' if they live elsewhere."
+            )
+
     def _validate_model_config(self, model, index: int, runner_names: set):
         """Validate a model configuration.
 
@@ -570,7 +726,6 @@ class ConfigManager:
             )
 
         int_fields = [
-            "n_ctx",
             "n_batch",
             "u_batch",
             "n_threads",
@@ -581,6 +736,15 @@ class ConfigManager:
         for field in int_fields:
             if field in model and not isinstance(model[field], int):
                 raise ValueError(f"Model {index}: {field} must be an integer")
+
+        # n_ctx: a token count, or "auto" (llama-server's --fit sizes it to
+        # the VRAM that is free when the model loads)
+        if "n_ctx" in model:
+            n_ctx = model["n_ctx"]
+            if isinstance(n_ctx, bool) or not (
+                isinstance(n_ctx, int) or n_ctx == "auto"
+            ):
+                raise ValueError(f"Model {index}: n_ctx must be an integer or 'auto'")
 
         # n_gpu_layers: an integer, or "auto"/"all" (llama.cpp builds from
         # late 2025 onward; "auto" is the upstream default)
@@ -610,6 +774,10 @@ class ConfigManager:
         for field in str_fields:
             if field in model and not isinstance(model[field], str):
                 raise ValueError(f"Model {index}: {field} must be a string")
+
+        model_args = split_args(model.get("args", ""))
+        self._validate_fit_options(model, index, model_args)
+        self._validate_shards(model, index, model_args)
 
         num_fields = ["rope-scale"]
         for field in num_fields:

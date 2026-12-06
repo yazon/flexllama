@@ -261,6 +261,8 @@ FlexLLama records per-model token throughput (generation and prompt tokens/sec) 
 - `history_points`: Number of recent completed-request samples kept per model (default: `60`).
 - `rate_limit_requests_per_minute`: Per-IP rate limit for the `/v1/metrics/throughput` endpoint (default: `120`).
 
+For models that use speculative decoding (MTP or a draft model), FlexLLama also records the share of drafted tokens that were accepted (`timings.draft_n` / `draft_n_accepted`). The dashboard shows it as a **Draft** chip on the model's throughput card and highlights it below 30%: most drafts are then thrown away, so a lower `--spec-draft-n-max` is usually faster. The `/v1/metrics/throughput` snapshot has it per model as `last_draft_acceptance`, `draft_acceptance_total` and `draft_tokens_total` (all `null` for models that don't draft).
+
 ## MCP Proxy Configuration (Experimental)
 
 > **Experimental:** upstream `llama-server` does not currently serve an MCP endpoint. It only acts as an MCP *client* for its built-in web UI (`--mcp-servers-config`). The proxy is useful when the `mcp`-tagged model's runner is a server that does serve MCP at `upstream_path`; against a stock `llama-server` the upstream returns 404. FlexLLama logs a warning at startup when the proxy is enabled.
@@ -314,7 +316,8 @@ Once enabled, send your MCP (JSON-RPC) requests to `POST http://localhost:8080/v
 #### Core Settings
 
 - `runner`: Which runner to use for this model
-- `model`: Path to .gguf model file
+- `model`: Path to .gguf model file. For a model split into several files (`name-00001-of-00003.gguf`, ...) give the **first** part; llama-server loads the other parts from the same folder. The config check warns when `model` points at a later part or when a part is missing.
+- `shards`: Extra GGUF files for the model, as a path or a list of paths (each passed as `--shard`). Use it when the other parts of a split model live in another folder, or to swap in a different per-layer embedding (PLE / engram) table, e.g. a higher-precision one (`--ple` is llama-server's alias for `--shard`).
 - `model_alias`: Name to use in API calls
 - `inherit_env`: Override runner's inherit_env setting for this model (optional)
 - `env`: Dictionary of environment variables specific to this model (overrides runner env)
@@ -335,7 +338,9 @@ Once enabled, send your MCP (JSON-RPC) requests to `POST http://localhost:8080/v
 
 #### Performance & Memory
 
-- `n_ctx`: Context window size (e.g., 4096, 8192, 32768)
+- `n_ctx`: Context window size (e.g., 4096, 8192, 32768), or `"auto"`: llama-server (`--fit`) then picks the largest context that fits in the VRAM that is free when the model loads. See [Automatic context size](#automatic-context-size-n_ctx-auto).
+- `fit_target_mib`: VRAM (MiB) `--fit` leaves free on each GPU (passed as `--fit-target`; upstream default 1024). A number, or a list with one value per GPU.
+- `fit_min_ctx`: Smallest context `--fit` may pick (passed as `--fit-ctx`; upstream default 4096). Only applies with `n_ctx: "auto"` (or unset).
 - `n_batch`: Batch size for processing (e.g., 256, 512)
 - `u_batch`: Physical batch size for prompt processing (e.g., 64, 128)
 - `n_threads`: Number of CPU threads to use
@@ -344,7 +349,7 @@ Once enabled, send your MCP (JSON-RPC) requests to `POST http://localhost:8080/v
 - `n_gpu_layers`: How many layers to offload to GPU: a number (99 for all layers), `"auto"` (let llama-server fit layers to free VRAM; the upstream default) or `"all"`. `"auto"`/`"all"` need a llama.cpp build from late 2025 or newer.
 - `tensor_split`: Array defining how to split model across GPUs (e.g., [1.0, 0.0])
 - `offload_kqv`: Whether to offload key-value cache to GPU (`true`/`false`)
-- `load_mode`: How llama-server loads the model file (passed as `--load-mode`): `"auto"` (upstream default: mmap unless a device doesn't support it), `"none"` (read without mmap), `"mmap"`, `"mmap+mlock"` (mmap and keep the model in RAM, no swapping), `"mlock"` (read **without** mmap and keep it in RAM), or `"dio"` (DirectIO).
+- `load_mode`: How llama-server loads the model file (passed as `--load-mode`): `"auto"` (upstream default: mmap unless a device doesn't support it), `"none"` (read without mmap), `"mmap"`, `"mmap+mlock"` (mmap and keep the model's CPU-resident tensors in RAM, no swapping; weights offloaded to the GPU are not locked, so this is cheap for fully offloaded models), `"mlock"` (read **without** mmap and keep it in RAM), or `"dio"` (DirectIO).
 - `use_mlock`: **Deprecated** — use `load_mode` instead. llama-server removed `--mlock` in September 2026; `use_mlock: true` is converted to `load_mode: "mmap+mlock"`, which is what the old `--mlock` did (it locked the default mmapped model). If both are set, `load_mode` wins.
 
 #### Optimization
@@ -389,10 +394,77 @@ If llama-server exits with an error while loading a model, FlexLLama does not re
 If a model that used to load now runs out of GPU memory, check these upstream default changes:
 
 - **Parallel slots:** llama-server now runs 4 parallel slots by default (sharing one KV cache). For models with sliding-window attention (Gemma, gpt-oss, ...) this makes the sliding-window part of the KV cache roughly 4× larger. Set `"n_parallel": 1` to get the old single-slot behavior.
-- **Automatic fitting (`--fit`):** on by default; it reduces unset `n_ctx` / `n_gpu_layers` to fit free VRAM. Explicit `n_ctx` / `n_gpu_layers` values, or `--fit off`, disable that.
+- **Automatic fitting (`--fit`):** on by default; it reduces unset `n_ctx` / `n_gpu_layers` to fit free VRAM. Explicit `n_ctx` / `n_gpu_layers` values, or `--fit off`, disable that. `n_ctx: "auto"` asks for it explicitly (see below).
 - **`n_gpu_layers: -1`** now means `"auto"`: with `--fit` on it is fitted to free VRAM (possibly fewer layers), with `--fit off` it offloads all layers. Use `"all"` or a number such as `99` to always request full offload.
 
 At the default log level, current builds no longer write load details such as `offloaded 29/29 layers to GPU` or per-device buffer sizes to the runner log. To check where a model's layers went, add `"args": "-lv 4"` to that model and look in `<runner_name>.log`.
+
+## Automatic context size (`n_ctx: "auto"`)
+
+Models with very long native contexts (hundreds of thousands of tokens or more) rarely fit their full context in VRAM, and finding the largest `n_ctx` that does takes trial and error. With `"n_ctx": "auto"`, FlexLLama leaves `--ctx-size` out and passes `--fit on`, so llama-server works it out at load time:
+
+```json
+{
+    "runner": "gpu-runner",
+    "model": "/path/to/model.gguf",
+    "model_alias": "big-context-model",
+    "n_ctx": "auto",
+    "fit_target_mib": 512,
+    "fit_min_ctx": 131072,
+    "n_gpu_layers": 99
+}
+```
+
+- A runner-wide `--fit off` in `extra_args` is ignored for this model (logged at INFO). `--fit off` in the model's own `args` is a config error.
+- `--fit` accounts for what the model allocates, including the KV cache type and the draft context of speculative decoding (MTP). In our tests on a 24 GB GPU it reached about 93% of the hand-tuned maximum with `fit_target_mib: 512`.
+- Set `n_gpu_layers` to a number. With `"auto"` (or unset), `--fit` may also move layers to the CPU when VRAM is short, which makes the model much slower.
+- When the model has loaded, FlexLLama reads the context llama-server chose from `/props`, logs it, shows it on the runner card in the dashboard and reports it in `/v1/models` (see below).
+
+**Free VRAM is measured when the model loads.** If another runner holds GPU memory at that moment, the model gets a smaller context. It keeps that context until it is loaded again, even after the other runner unloads. FlexLLama logs a warning when a model gets less context than it did on an earlier load; restart its runner from the dashboard once the GPU is free to get the full context. Use `fit_min_ctx` for the context you actually need: if even that does not fit, the load fails for lack of memory, and FlexLLama then stops idle runners and tries once more (see [llama.cpp Version Compatibility](#llamacpp-version-compatibility)).
+
+### Context length in `/v1/models`
+
+Each entry in `/v1/models` has a `context_length` field (the OpenRouter convention many clients read) with the tokens one request can use:
+
+- for a loaded model, the per-slot context llama-server reports;
+- otherwise, a numeric `n_ctx`, divided by `n_parallel` when that is above 1 and `--kv-unified` is not in `args`.
+
+The field is left out while the value is unknown (`n_ctx: "auto"` or unset, model not loaded).
+
+## Large-context MoE models (example: Qwen4-35B-A3B)
+
+Measured on one RTX 3090 (24 GB) with llama.cpp b12993 and Qwen4-35B-A3B UD-IQ4_XS from Unsloth. Use the numbers as a guide; they depend on GPU, build and quantization.
+
+**Split GGUF and the engram table.** The model comes as two files; the second holds an 11 GB per-layer embedding ("engram") table. Point `model` at `...-00001-of-00002.gguf`. llama-server reads tensors over 4 GiB lazily from the memory-mapped file (`--lazy-mode auto`, the default), so the table stays on disk and in the page cache instead of in VRAM, without any `-ot` overrides. Only the rows a prompt uses are read (about 3% for a 30k-token prompt), and once they are cached it is as fast as keeping the table in RAM. To use a different precision of the table, list its file in `shards`. Unsloth publishes the table separately in the repo's `engram/` folder at IQ4_NL (the one bundled with the 4-bit quants), Q5_1, Q8_0 and BF16; those files end in `.gguf_file` and can be passed as they are. A higher-precision table costs disk space and page cache, not VRAM, so the context size does not change.
+
+**`load_mode` and lazy loading.** `"mmap+mlock"` works with the default lazy mode: lazily read tensors are not locked. Do not combine it with `--lazy-mode off`, which turns the 11 GB table into a locked CPU tensor and can get the process killed for lack of RAM.
+
+**KV cache.** Approximate VRAM per context token at `u_batch` 512 (plus a compute buffer of about 3.9 KiB per token that also grows with context):
+
+| `cache-type-k` / `-v` | KiB per token | Perplexity at 32k |
+|---|---|---|
+| f16 | 25 | 2.8068 |
+| q8_0 | 13.3 | 2.8128 |
+| q4_0 | 7.0 | 2.8195 |
+
+q4_0 is a good default for long contexts: half the memory of q8_0, with a negligible quality loss.
+
+**Multi-token prediction (MTP).** The model has an MTP head that drafts tokens for itself:
+
+```json
+"args": "--spec-type draft-mtp --spec-draft-n-max 2 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 64"
+```
+
+| | Max context (24 GB) | Prompt t/s | Gen t/s, short | Gen t/s @131k | Gen t/s @300k |
+|---|---|---|---|---|---|
+| no MTP | 440k | 2600–3600 | 118 | 56 | 35 |
+| MTP, `--spec-draft-n-max 2` | 304k | −18–26% | 141 | 89 | 63 |
+
+MTP speeds up generation more the longer the context gets, but its draft context costs VRAM (about 2.2 KiB per token, even with `--spec-draft-n-ubatch 64`) and it slows prompt processing. `--spec-draft-n-max 3` was slower than 2: the third drafted token was accepted only 7% of the time. Check the dashboard's **Draft** chip when tuning. Two model entries with the same file, one with MTP and one without (for the largest context), work well.
+
+**Keep all layers on the GPU.** Moving expert layers to the CPU (`--n-cpu-moe 8`) cut prompt speed from 3600 to 950 t/s and generation from 95 to 34 t/s. A smaller KV cache type or a smaller context is a much better trade.
+
+**Reasoning.** `reasoning_effort` (`xhigh`, `high`, `low`, `off`) is passed through to the chat template unchanged. Allow a generous `max_tokens`: in our coding benchmark at `high` effort, answers used up to about 51k tokens, and one in 21 kept re-checking its answer past 64k.
 
 ## Audio Endpoints
 

@@ -29,6 +29,8 @@
 
 ![FlexLLama Dashboard](static/dashboard.gif)
 
+![FlexLLama GPU Metrics and Token Throughput](static/dashboard-gpu.gif)
+
 ## Quickstart
 
 > **🚀 Want to get started in 5 minutes?** Check out our [**QUICKSTART.md**](QUICKSTART.md) for a simple Docker setup with the Qwen3.5-4B model!

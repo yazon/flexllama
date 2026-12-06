@@ -384,14 +384,18 @@ class APIServer:
         """
         models = []
         for alias in self.runner_manager.get_model_aliases():
-            models.append(
-                {
-                    "id": alias,
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "user",
-                }
-            )
+            entry = {
+                "id": alias,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "user",
+            }
+            # Extra field (OpenRouter-style) that many clients read to size
+            # their conversation; omitted while the value is unknown.
+            context_length = self.runner_manager.get_context_length(alias)
+            if context_length is not None:
+                entry["context_length"] = context_length
+            models.append(entry)
 
         response = {"object": "list", "data": models}
 
@@ -455,6 +459,12 @@ class APIServer:
                                     "status": HealthStatus.OK,
                                     "message": HealthMessages.READY,
                                 }
+                                # Loaded from the dashboard without a request
+                                # yet: read its context size for runner_info.
+                                if not runner.context_info_checked:
+                                    await self.runner_manager.record_context_info(
+                                        runner
+                                    )
                             elif response.status == 503:
                                 # Parse the error response
                                 try:
@@ -552,6 +562,10 @@ class APIServer:
                     "is_active": active_runners.get(runner_name, False),
                     "auto_unload_timeout_seconds": runner.auto_unload_timeout_seconds,
                     "auto_unload_countdown_seconds": auto_unload_countdown,
+                    # Context of the loaded model as llama-server reports it
+                    # (per slot), so fitted n_ctx "auto" values are visible.
+                    "n_ctx": runner.effective_n_ctx,
+                    "n_slots": runner.n_slots,
                 }
 
         response = {
