@@ -26,7 +26,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend import runner as runner_module  # noqa: E402
-from backend.config import ConfigManager  # noqa: E402
+from backend.config import ConfigManager, strip_fit_off  # noqa: E402
 from backend.runner import (  # noqa: E402
     RunnerManager,
     RunnerProcess,
@@ -206,6 +206,71 @@ class ModelOptionTests(unittest.TestCase):
         self.assertNotIn("--parallel", build({}, CURRENT_FLAGS))
 
 
+FIT_FLAGS = CURRENT_FLAGS | {"--fit", "--fit-target", "--fit-ctx", "--shard"}
+
+
+class ContextOptionTests(unittest.TestCase):
+    def test_numeric_n_ctx_becomes_ctx_size(self):
+        cmd = build({"n_ctx": 8192}, FIT_FLAGS)
+        self.assertEqual(value_after(cmd, "--ctx-size"), "8192")
+        self.assertNotIn("--fit", cmd)
+
+    def test_auto_n_ctx_turns_fit_on_without_ctx_size(self):
+        cmd = build({"n_ctx": "auto"}, FIT_FLAGS)
+        self.assertNotIn("--ctx-size", cmd)
+        self.assertEqual(value_after(cmd, "--fit"), "on")
+
+    def test_fit_target_and_min_ctx(self):
+        cmd = build(
+            {"n_ctx": "auto", "fit_target_mib": [512, 1024], "fit_min_ctx": 65536},
+            FIT_FLAGS,
+        )
+        self.assertEqual(value_after(cmd, "--fit-target"), "512,1024")
+        self.assertEqual(value_after(cmd, "--fit-ctx"), "65536")
+        cmd = build({"n_ctx": "auto", "fit_target_mib": 512}, FIT_FLAGS)
+        self.assertEqual(value_after(cmd, "--fit-target"), "512")
+
+    def test_auto_n_ctx_overrides_runner_fit_off(self):
+        for extra in (["--fit", "off"], ["-fit", "0"], ["--fit=off"]):
+            with self.subTest(extra_args=extra):
+                with self.assertLogs("backend.runner", level="INFO") as logs:
+                    cmd = build({"n_ctx": "auto"}, FIT_FLAGS, extra + ["--verbose"])
+                self.assertEqual(cmd[cmd.index("--fit") :].count("--fit"), 1)
+                self.assertEqual(value_after(cmd, "--fit"), "on")
+                self.assertNotIn("--fit=off", cmd)
+                self.assertIn("--verbose", cmd)
+                self.assertTrue(any("ignoring '--fit off'" in m for m in logs.output))
+
+    def test_runner_fit_off_kept_for_numeric_n_ctx(self):
+        cmd = build({"n_ctx": 4096}, FIT_FLAGS, ["--fit", "off"])
+        self.assertEqual(value_after(cmd, "--fit"), "off")
+
+    def test_auto_n_ctx_on_build_without_fit_warns(self):
+        with self.assertLogs("backend.runner", level="WARNING") as logs:
+            cmd = build({"n_ctx": "auto"}, CURRENT_FLAGS)
+        self.assertNotIn("--fit", cmd)
+        self.assertNotIn("--ctx-size", cmd)
+        self.assertTrue(any("has no --fit" in m for m in logs.output))
+
+    def test_shards_become_repeated_shard_flags(self):
+        cmd = build({"shards": "/ple.gguf"}, FIT_FLAGS)
+        self.assertEqual(value_after(cmd, "--shard"), "/ple.gguf")
+        cmd = build({"shards": ["/a,1.gguf", "/b.gguf"]}, FIT_FLAGS)
+        self.assertEqual(
+            [cmd[i + 1] for i, token in enumerate(cmd) if token == "--shard"],
+            ["/a,1.gguf", "/b.gguf"],
+        )
+
+    def test_strip_fit_off(self):
+        self.assertEqual(strip_fit_off(["--fit", "off", "-v"]), (["-v"], True))
+        self.assertEqual(strip_fit_off(["--fit", "on"]), (["--fit", "on"], False))
+        self.assertEqual(
+            strip_fit_off(["--fit-target", "0"]), (["--fit-target", "0"], False)
+        )
+        self.assertEqual(strip_fit_off(["-fit=disabled"]), ([], True))
+        self.assertEqual(strip_fit_off(["--fit"]), (["--fit"], False))
+
+
 class LoadErrorTests(unittest.TestCase):
     def test_picks_first_error_level_line(self):
         lines = [
@@ -370,6 +435,7 @@ class StartFailureTests(unittest.TestCase):
 #   *late-oom*  answers /health with 503 (loading), then fails the same way
 #   *loading*   answers 503 until "<model>.ready" exists, then 200
 #   otherwise   answers 200 (loaded)
+# /props reports the per-slot context from "<model>.ctx" (default 4096).
 FAKE_SERVER = """
 import os, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -395,6 +461,15 @@ if name.startswith("late-oom"):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/props":
+            ctx_file = model + ".ctx"
+            n_ctx = int(open(ctx_file).read()) if os.path.exists(ctx_file) else 4096
+            body = '{"default_generation_settings": {"n_ctx": %d}, "total_slots": 1}' % n_ctx
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body.encode())
+            return
         loading = name.startswith("late-oom") or (
             name.startswith("loading") and not os.path.exists(model + ".ready")
         )
@@ -432,7 +507,7 @@ class RunnerLifecycleTests(unittest.TestCase):
         self.tmp.cleanup()
         runner_module._SUPPORTED_FLAGS_CACHE.clear()
 
-    def _manager(self, models, auto_unload=0, max_retries=3):
+    def _manager(self, models, auto_unload=0, max_retries=3, model_options=None):
         """Build a RunnerManager with one runner per entry of models (alias -> file)."""
         config = {
             "api": {"host": "127.0.0.1", "port": free_port()},
@@ -453,6 +528,7 @@ class RunnerLifecycleTests(unittest.TestCase):
                     "runner": runner,
                     "model": os.path.join(self.tmp.name, filename),
                     "model_alias": alias,
+                    **(model_options or {}),
                 }
             )
         path = os.path.join(self.tmp.name, "config.json")
@@ -555,6 +631,90 @@ class RunnerLifecycleTests(unittest.TestCase):
         self.assertTrue(still_loading)
         self.assertFalse(after_load)
 
+    def test_context_size_is_read_after_load(self):
+        manager = self._manager(
+            {"m": "m.gguf"}, model_options={"n_ctx": 8192, "n_parallel": 4}
+        )
+        with open(os.path.join(self.tmp.name, "m.gguf.ctx"), "w") as f:
+            f.write("2048")
+
+        async def scenario():
+            try:
+                before = manager.get_context_length("m")
+                ok, _ = await manager.ensure_model_ready_with_retry("m")
+                self.assertTrue(ok)
+                runner = manager.runners["runner0"]
+                return before, runner.effective_n_ctx, manager.get_context_length("m")
+            finally:
+                await manager.stop_all_runners()
+
+        with self.assertLogs("backend.runner", level="INFO") as logs:
+            before, effective, after = asyncio.run(scenario())
+        self.assertEqual(before, 2048)  # 8192 split between 4 slots
+        self.assertEqual(effective, 2048)
+        self.assertEqual(after, 2048)
+        self.assertTrue(any("context 2,048 tokens per slot" in m for m in logs.output))
+        self.assertIsNone(manager.runners["runner0"].effective_n_ctx)  # stopped
+
+    def test_smaller_fitted_context_warns(self):
+        manager = self._manager({"m": "m.gguf"}, model_options={"n_ctx": "auto"})
+        ctx_file = os.path.join(self.tmp.name, "m.gguf.ctx")
+
+        async def load(n_ctx):
+            with open(ctx_file, "w") as f:
+                f.write(str(n_ctx))
+            try:
+                ok, _ = await manager.ensure_model_ready_with_retry("m")
+                self.assertTrue(ok)
+                return manager.get_context_length("m")
+            finally:
+                await manager.stop_all_runners()
+
+        with self.assertLogs("backend.runner", level="INFO") as logs:
+            first = asyncio.run(load(300000))
+            second = asyncio.run(load(120000))
+        self.assertEqual((first, second), (300000, 120000))
+        self.assertIsNone(manager.get_context_length("m"))  # auto, not loaded
+        warnings = [
+            m for m in logs.output if m.startswith("WARNING") and "less than" in m
+        ]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("120,000", warnings[0])
+
+
+class ContextLengthTests(unittest.TestCase):
+    """Per-request context reported in /v1/models for models that are not loaded."""
+
+    def _length(self, **options):
+        config = {
+            "api": {"host": "127.0.0.1", "port": 8080},
+            "runner1": {"type": "llama-server", "path": "llama-server", "port": 8085},
+            "models": [
+                {"runner": "runner1", "model": "/m.gguf", "model_alias": "m", **options}
+            ],
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(config, handle)
+            path = handle.name
+        try:
+            with self.assertLogs("backend.config", level="WARNING"):  # missing file
+                manager = RunnerManager(ConfigManager(path))
+        finally:
+            os.unlink(path)
+        return manager.get_context_length("m")
+
+    def test_numeric_context(self):
+        self.assertEqual(self._length(n_ctx=8192), 8192)
+        self.assertEqual(self._length(n_ctx=8192, n_parallel=1), 8192)
+        self.assertEqual(self._length(n_ctx=8192, n_parallel=4), 2048)
+        self.assertEqual(
+            self._length(n_ctx=8192, n_parallel=4, args="--kv-unified"), 8192
+        )
+
+    def test_unknown_context(self):
+        self.assertIsNone(self._length(n_ctx="auto"))
+        self.assertIsNone(self._length())
+
 
 class ConfigValidationTests(unittest.TestCase):
     def _load(self, **model_overrides):
@@ -621,6 +781,76 @@ class ConfigValidationTests(unittest.TestCase):
         with self.assertLogs("backend.config", level="WARNING") as logs:
             self._load(talker_model="/talker.gguf")
         self.assertTrue(any("custom TTS server" in line for line in logs.output))
+
+    def test_n_ctx_accepts_number_and_auto(self):
+        self._load(n_ctx=8192)
+        self._load(n_ctx="auto")
+        for bad in ("max", True, 8192.0):
+            with self.subTest(n_ctx=bad), self.assertRaises(ValueError):
+                self._load(n_ctx=bad)
+
+    def test_fit_options(self):
+        self._load(n_ctx="auto", fit_target_mib=512, fit_min_ctx=65536)
+        self._load(n_ctx="auto", fit_target_mib=[512, 1024])
+        for bad in (-1, "512", [], [512, "x"], True):
+            with self.subTest(fit_target_mib=bad), self.assertRaises(ValueError):
+                self._load(fit_target_mib=bad)
+        with self.assertRaises(ValueError):
+            self._load(fit_min_ctx=0)
+
+    def test_fit_min_ctx_with_numeric_n_ctx_warns(self):
+        with self.assertLogs("backend.config", level="WARNING") as logs:
+            self._load(n_ctx=8192, fit_min_ctx=4096)
+        self.assertTrue(any("fit_min_ctx only applies" in m for m in logs.output))
+
+    def test_auto_n_ctx_with_fit_off_in_args_fails(self):
+        with self.assertRaises(ValueError):
+            self._load(n_ctx="auto", args="--fit off")
+        self._load(n_ctx=8192, args="--fit off")
+
+    def test_shards_must_be_paths(self):
+        for bad in ([], [""], 5, ["/a.gguf", 1]):
+            with self.subTest(shards=bad), self.assertRaises(ValueError):
+                self._load(shards=bad)
+
+    def _split_files(self, names):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in names:
+            open(os.path.join(tmp.name, name), "w").close()
+        return tmp.name
+
+    def test_split_model_must_start_at_first_part(self):
+        folder = self._split_files(["q-00001-of-00002.gguf", "q-00002-of-00002.gguf"])
+        with self.assertLogs("backend.config", level="WARNING") as logs:
+            self._load(model=os.path.join(folder, "q-00002-of-00002.gguf"))
+        self.assertTrue(any("q-00001-of-00002.gguf" in m for m in logs.output))
+
+    def test_split_model_missing_part_warns(self):
+        folder = self._split_files(["q-00001-of-00003.gguf", "q-00003-of-00003.gguf"])
+        first = os.path.join(folder, "q-00001-of-00003.gguf")
+        with self.assertLogs("backend.config", level="WARNING") as logs:
+            self._load(model=first)
+        self.assertTrue(any("q-00002-of-00003.gguf" in m for m in logs.output))
+        self.assertFalse(any("q-00003-of-00003.gguf" in m for m in logs.output))
+
+    def test_split_model_complete_or_with_shards_is_quiet(self):
+        folder = self._split_files(
+            ["q-00001-of-00002.gguf", "q-00002-of-00002.gguf", "ple.gguf"]
+        )
+        with self.assertNoLogs("backend.config", level="WARNING"):
+            self._load(model=os.path.join(folder, "q-00001-of-00002.gguf"))
+        os.unlink(os.path.join(folder, "q-00002-of-00002.gguf"))
+        with self.assertNoLogs("backend.config", level="WARNING"):
+            self._load(
+                model=os.path.join(folder, "q-00001-of-00002.gguf"),
+                shards=os.path.join(folder, "ple.gguf"),
+            )
+        with self.assertNoLogs("backend.config", level="WARNING"):
+            self._load(
+                model=os.path.join(folder, "q-00001-of-00002.gguf"),
+                args="--ple " + os.path.join(folder, "ple.gguf"),
+            )
 
     def test_example_configs_validate(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -31,6 +31,7 @@ HISTORY_FIELDS = (
     "prompt_tokens_per_second",
     "completion_tokens",
     "prompt_tokens",
+    "draft_acceptance",
     "timestamp",
 )
 
@@ -69,6 +70,9 @@ class ThroughputMetricsCollector:
         self._history: dict[str, dict[str, deque]] = {}
         # Per model_alias -> total completed requests recorded.
         self._request_counts: dict[str, int] = {}
+        # Per model_alias -> [drafted tokens, accepted drafted tokens] summed
+        # over requests that used speculative decoding (MTP, draft model, ...).
+        self._draft_totals: dict[str, list[float]] = {}
         self._last_recorded_at: float | None = None
 
     @property
@@ -93,7 +97,9 @@ class ThroughputMetricsCollector:
         Derives generation tokens/sec from ``timings.predicted_per_second``
         when present, otherwise from ``usage.completion_tokens`` divided by the
         measured wall-clock seconds. Prompt tokens/sec is taken from
-        ``timings.prompt_per_second`` when present. A sample is only recorded
+        ``timings.prompt_per_second`` when present. With speculative decoding,
+        ``timings.draft_n`` / ``draft_n_accepted`` give the share of drafted
+        tokens that were accepted. A sample is only recorded
         when generation-side data is available (predicted_per_second or
         completion_tokens > 0), so prompt-only responses (embeddings/rerank)
         do not pollute the generation throughput charts.
@@ -126,6 +132,13 @@ class ThroughputMetricsCollector:
 
             prompt_tps = _safe_float(timings.get("prompt_per_second"))
 
+            draft_n = _safe_float(timings.get("draft_n"))
+            draft_accepted = _safe_float(timings.get("draft_n_accepted"))
+            draft_acceptance = None
+            if draft_n and draft_accepted is not None:
+                draft_accepted = min(draft_accepted, draft_n)
+                draft_acceptance = draft_accepted / draft_n
+
             # Only record when generation-side data is present; prompt-only
             # responses (e.g. embeddings/rerank) are skipped so the generation
             # tok/s chart is not polluted with misleading zeros.
@@ -148,7 +161,13 @@ class ThroughputMetricsCollector:
             buffers["prompt_tokens_per_second"].append(prompt_tps)
             buffers["completion_tokens"].append(completion_tokens)
             buffers["prompt_tokens"].append(prompt_tokens)
+            buffers["draft_acceptance"].append(draft_acceptance)
             buffers["timestamp"].append(now)
+
+            if draft_acceptance is not None:
+                totals = self._draft_totals.setdefault(model_alias, [0.0, 0.0])
+                totals[0] += draft_n
+                totals[1] += draft_accepted
 
             self._request_counts[model_alias] = (
                 self._request_counts.get(model_alias, 0) + 1
@@ -163,7 +182,8 @@ class ThroughputMetricsCollector:
 
         When disabled, returns a stable "disabled" envelope with empty model
         and history collections. When enabled, returns per-model summary stats
-        (last/avg-1m/peak generation tok/s and last prompt tok/s) plus the full
+        (last/avg-1m/peak generation tok/s, last prompt tok/s and, for models
+        using speculative decoding, the draft acceptance rate) plus the full
         bounded history with deques serialized to lists.
 
         Returns:
@@ -193,6 +213,12 @@ class ThroughputMetricsCollector:
             last_prompt = _last_non_null(prompt_values)
             avg_gen, peak_gen = _rolling_avg_and_peak(gen_values, ts_values)
 
+            draft_buf = buffers.get("draft_acceptance")
+            last_draft = _last_non_null(
+                list(draft_buf) if draft_buf is not None else []
+            )
+            drafted, accepted = self._draft_totals.get(alias, (0.0, 0.0))
+
             models.append(
                 {
                     "alias": alias,
@@ -201,6 +227,10 @@ class ThroughputMetricsCollector:
                     "avg_gen_tps_1m": avg_gen,
                     "peak_gen_tps": peak_gen,
                     "last_prompt_tps": last_prompt,
+                    # None unless the model used speculative decoding.
+                    "last_draft_acceptance": last_draft,
+                    "draft_acceptance_total": accepted / drafted if drafted else None,
+                    "draft_tokens_total": int(drafted) if drafted else None,
                 }
             )
 

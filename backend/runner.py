@@ -20,9 +20,9 @@ import psutil
 import shlex
 
 try:
-    from .config import is_builtin_chat_template_name
+    from .config import is_builtin_chat_template_name, split_args, strip_fit_off
 except ImportError:  # executed as a script: python backend/runner.py
-    from config import is_builtin_chat_template_name
+    from config import is_builtin_chat_template_name, split_args, strip_fit_off
 
 # Get logger for this module
 logger = logging.getLogger(__name__)
@@ -233,6 +233,7 @@ class RunnerProcess:
         # becomes True once /health reports ready; until then the runner is
         # loading and must not be auto-unloaded or evicted.
         self.model_loaded = False
+        self._reset_context_info()
 
         # Why the last start of load_error_alias failed: llama-server exited
         # with an error before the model finished loading. Cleared on start.
@@ -428,6 +429,7 @@ class RunnerProcess:
         self.is_starting = True
         self.start_time = time.time()
         self.model_loaded = False
+        self._reset_context_info()
         self.load_error = None
         self.load_error_alias = None
         self.load_error_ts = None
@@ -674,6 +676,7 @@ class RunnerProcess:
             self.process = None
             self.current_model = None  # Reset current model
             self.model_loaded = False
+            self._reset_context_info()
 
             # Reset auto-unload state
             self.last_activity_ts = None
@@ -696,6 +699,7 @@ class RunnerProcess:
             self.process = None
             self.current_model = None
             self.model_loaded = False
+            self._reset_context_info()
             # Reset auto-unload state
             self.last_activity_ts = None
             self.active_requests = 0
@@ -729,6 +733,7 @@ class RunnerProcess:
             self.process = None
             self.current_model = None  # Reset current model
             self.model_loaded = False
+            self._reset_context_info()
 
             # Close log file
             if self.output_file is not None:
@@ -769,6 +774,49 @@ class RunnerProcess:
         if not self.model_loaded and self.process is not None:
             self.model_loaded = True
             self.last_activity_ts = time.time()
+
+    def _reset_context_info(self) -> None:
+        """Forget the context size read from the server; it is re-read after the next load."""
+        # Per-slot context size and slot count reported by llama-server's /props
+        # for the loaded model (None = unknown or not loaded yet).
+        self.effective_n_ctx: int | None = None
+        self.n_slots: int | None = None
+        self.context_info_checked = False
+
+    async def fetch_context_info(self) -> tuple[int | None, int | None]:
+        """Read the loaded model's per-slot context size and slot count from /props.
+
+        Stores them as effective_n_ctx / n_slots. Both stay None when the
+        server has no /props (e.g. a custom runner) or omits the fields.
+
+        Returns:
+            A tuple of (effective_n_ctx, n_slots).
+        """
+        url = f"http://{self.host}:{self.port}/props"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=5)
+                ) as response:
+                    if response.status != 200:
+                        return None, None
+                    props = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return None, None
+        if not isinstance(props, dict):
+            return None, None
+
+        def positive_int(value: object) -> int | None:
+            """Return value when it is a positive integer, else None."""
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+            return None
+
+        settings = props.get("default_generation_settings")
+        if isinstance(settings, dict):
+            self.effective_n_ctx = positive_int(settings.get("n_ctx"))
+        self.n_slots = positive_int(props.get("total_slots"))
+        return self.effective_n_ctx, self.n_slots
 
     def _parse_runner_path_with_env(
         self, raw_path: str
@@ -847,6 +895,34 @@ class RunnerProcess:
         if self.supported_flags is None:
             return default
         return flag in self.supported_flags
+
+    def _context_args(self, model_config: dict) -> list[str]:
+        """Translate n_ctx / fit_target_mib / fit_min_ctx into llama-server args.
+
+        A numeric n_ctx becomes --ctx-size. n_ctx "auto" leaves --ctx-size out
+        and turns on --fit, so llama-server picks the largest context that
+        fits in the VRAM that is free at load time.
+        """
+        args: list[str] = []
+        n_ctx = model_config.get("n_ctx")
+        if n_ctx == "auto":
+            if self._supports("--fit"):
+                args.extend(["--fit", "on"])
+            else:
+                logger.warning(
+                    f"Runner {self.runner_name}: this llama-server build has no --fit; "
+                    "n_ctx 'auto' falls back to the build's default context size"
+                )
+        elif n_ctx is not None:
+            args.extend(["--ctx-size", str(n_ctx)])
+
+        if "fit_target_mib" in model_config:
+            target = model_config["fit_target_mib"]
+            values = target if isinstance(target, list) else [target]
+            args.extend(["--fit-target", ",".join(str(v) for v in values)])
+        if "fit_min_ctx" in model_config:
+            args.extend(["--fit-ctx", str(model_config["fit_min_ctx"])])
+        return args
 
     def _load_mode_args(self, model_config: dict) -> list[str]:
         """Translate load_mode / deprecated use_mlock into llama-server args.
@@ -1008,6 +1084,13 @@ class RunnerProcess:
                 f"Command building: After mmproj, {len(cmd)} items: {cmd[-2:]}"
             )
 
+        # Extra GGUF files (other parts of a split model, or a replacement
+        # per-layer embedding table); llama-server accepts --shard repeatedly.
+        shards = model_config.get("shards")
+        if shards:
+            for path in [shards] if isinstance(shards, str) else shards:
+                cmd.extend(["--shard", path])
+
         # Audio encoder is an alias for the audio-capable multimodal projector,
         # which llama-server loads via --mmproj. Only emit it when an explicit
         # mmproj is not already set, since llama-server rejects a duplicate flag.
@@ -1041,9 +1124,8 @@ class RunnerProcess:
             cmd.extend(["--alias", model_config["model_alias"]])
             logger.debug(f"Command building: After alias, {len(cmd)} items: {cmd[-2:]}")
 
-        if "n_ctx" in model_config:
-            cmd.extend(["--ctx-size", str(model_config["n_ctx"])])
-            logger.debug(f"Command building: After n_ctx, {len(cmd)} items: {cmd[-2:]}")
+        cmd.extend(self._context_args(model_config))
+        logger.debug(f"Command building: After context args, {len(cmd)} items")
 
         if "n_batch" in model_config:
             cmd.extend(["--batch-size", str(model_config["n_batch"])])
@@ -1218,8 +1300,19 @@ class RunnerProcess:
                     f"Command building: Using fallback split, {len(cmd)} items: added {len(model_args)} args"
                 )
 
-        # Add extra arguments
-        user_args.extend(self.runner_config.get("extra_args", []))
+        # Add extra arguments. A runner-wide "--fit off" would cancel the
+        # "--fit on" that n_ctx "auto" needs (extra_args come last), so the
+        # model's setting wins.
+        extra_args = list(self.runner_config.get("extra_args", []))
+        if model_config.get("n_ctx") == "auto":
+            extra_args, removed = strip_fit_off(extra_args)
+            if removed:
+                logger.info(
+                    f"Runner {self.runner_name}: ignoring '--fit off' from extra_args "
+                    f"for {model_config.get('model_alias', model_config['model'])}, "
+                    "whose n_ctx is 'auto'"
+                )
+        user_args.extend(extra_args)
 
         cmd.extend(self._translate_legacy_load_flags(user_args, load_mode_set))
 
@@ -1279,6 +1372,9 @@ class RunnerManager:
         self.runners = {}  # Map of runner name to RunnerProcess
         self.model_runner_map = {}  # Map of model alias to runner name
         self.mcp_model_aliases: list[str] = []  # Aliases of mcp-tagged models
+        # Largest context llama-server fitted so far for each n_ctx "auto"
+        # model, to notice when a later load got less.
+        self._best_fitted_ctx: dict[str, int] = {}
         self.timeout = (
             config_manager.get_request_timeout_seconds()
         )  # Configurable timeout
@@ -1578,6 +1674,80 @@ class RunnerManager:
         """
         return list(self.model_runner_map.keys())
 
+    async def record_context_info(self, runner: RunnerProcess) -> None:
+        """Read the loaded model's real context size once per load and log it.
+
+        With n_ctx "auto", llama-server sizes the context to the VRAM that is
+        free at load time, so a smaller value than this model got before
+        usually means another runner held GPU memory when it loaded.
+
+        Args:
+            runner: The runner whose model just finished loading.
+        """
+        runner.context_info_checked = True
+        model = runner.current_model
+        n_ctx, n_slots = await runner.fetch_context_info()
+        if n_ctx is None or model is None:
+            return
+        alias = model.get("model_alias", os.path.basename(model["model"]))
+        slots = f" x {n_slots} slots" if n_slots and n_slots > 1 else ""
+        if model.get("n_ctx") != "auto":
+            logger.info(f"Model {alias}: context {n_ctx:,} tokens per slot{slots}")
+            return
+        best = self._best_fitted_ctx.get(alias, 0)
+        self._best_fitted_ctx[alias] = max(best, n_ctx)
+        logger.info(
+            f"Model {alias}: n_ctx 'auto' fitted {n_ctx:,} tokens per slot{slots}"
+        )
+        if n_ctx < best:
+            logger.warning(
+                f"Model {alias} got a {n_ctx:,}-token context, less than the "
+                f"{best:,} it got before: another runner probably held GPU memory "
+                "when it loaded. Restart its runner once the GPU is free to get "
+                "the full context."
+            )
+
+    def get_context_length(self, model_alias: str) -> int | None:
+        """Return how many tokens one request to a model can use, when known.
+
+        Uses the value the runner reported when this model is loaded.
+        Otherwise derives it from a numeric n_ctx: llama-server splits it
+        between n_parallel slots unless --kv-unified is given (the default
+        slot setup shares one cache, so each request can use all of it).
+
+        Args:
+            model_alias: Alias of the model.
+
+        Returns:
+            The per-request context size, or None when it is not known yet
+            (n_ctx "auto" or unset on a model that is not loaded).
+        """
+        runner_name = self.model_runner_map.get(model_alias)
+        runner = self.runners.get(runner_name) if runner_name else None
+        if (
+            runner is not None
+            and runner.is_model_loaded(model_alias)
+            and runner.effective_n_ctx
+        ):
+            return runner.effective_n_ctx
+        try:
+            model = self.config_manager.get_model_config(model_alias)
+        except ValueError:
+            return None
+        n_ctx = model.get("n_ctx")
+        if isinstance(n_ctx, bool) or not isinstance(n_ctx, int) or n_ctx <= 0:
+            return None
+        n_parallel = model.get("n_parallel")
+        args = split_args(model.get("args", ""))
+        if (
+            isinstance(n_parallel, int)
+            and n_parallel > 1
+            and "--kv-unified" not in args
+            and "-kvu" not in args
+        ):
+            return n_ctx // n_parallel
+        return n_ctx
+
     def get_mcp_model_aliases(self) -> list[str]:
         """Get the aliases of all MCP-tagged models in configuration order.
 
@@ -1862,6 +2032,8 @@ class RunnerManager:
                     ) as response:
                         if response.status == 200:
                             runner.mark_model_loaded()
+                            if not runner.context_info_checked:
+                                await self.record_context_info(runner)
                             return True, None
                         elif response.status == 503:
                             # Parse the error response for loading status
